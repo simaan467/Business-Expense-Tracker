@@ -20,6 +20,14 @@
         <div class="action-row"><button id="saveProfileButton" type="submit">Save name</button><a class="button-link button-secondary" href="index.html">Cancel</a></div>
       </form>
       <p id="profileNameStatus" class="helper-text" role="status" aria-live="polite"></p>
+      <hr />
+      <div class="panel-head"><div><span class="eyebrow eyebrow-soft">MCP access</span><h2>Personal MCP tokens</h2><p class="helper-text">Create one token per AI client. It can access only your assigned projects and is shown once.</p></div></div>
+      <form id="mcpTokenForm" class="profile-form">
+        <label class="field"><span>Token label</span><input id="mcpTokenLabel" maxlength="80" required placeholder="My Claude Desktop" /></label>
+        <div class="action-row"><button id="createMcpTokenButton" type="submit">Create MCP token</button></div>
+      </form>
+      <label id="mcpTokenRevealField" class="field" hidden><span>Copy this token now — it will not be shown again</span><textarea id="mcpTokenReveal" rows="3" readonly></textarea></label>
+      <div id="mcpTokenList" class="helper-text" aria-live="polite"></div>
     </main>
   </div>
   <div id="profileNameToast" class="request-success-toast" role="status" aria-live="polite" hidden>

@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: earthnest-developers
+    name: earthnestdevelopers
     runtime: node
     plan: free
     buildCommand: npm ci

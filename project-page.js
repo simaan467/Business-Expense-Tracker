@@ -247,77 +247,45 @@ function renderInvestorHistory() {
 }
 
 function renderTransactionForm() {
-  const roleSelect = document.getElementById("transactionMemberType");
-  const memberSelect = document.getElementById("transactionMember");
   const button = document.getElementById("addTransactionButton");
   const helper = document.getElementById("transactionHelper");
-  const selectedRole = roleSelect.value;
-  const selectedMember = memberSelect.value;
-  const availableRoles = getAvailableEntryRoles();
-  const resolvedRole = availableRoles.includes(selectedRole)
-    ? selectedRole
-    : (availableRoles[0] || "");
-  const memberOptions = resolvedRole ? getAssignedMemberNames(resolvedRole) : [];
-
-  roleSelect.innerHTML = `<option value="">${escapeHtml(t("common.chooseRole"))}</option>`;
-  availableRoles.forEach(memberType => {
-    roleSelect.innerHTML += `
-      <option value="${escapeHtml(memberType)}">${escapeHtml(getMemberTypeLabel(memberType))}</option>
-    `;
-  });
-  roleSelect.value = resolvedRole;
-  roleSelect.disabled = availableRoles.length <= 1;
-
-  memberSelect.innerHTML = `
-    <option value="">${escapeHtml(
-      resolvedRole
-        ? t(`common.${resolvedRole === "Supervisor" ? "chooseExistingSupervisor" : "chooseExistingInvestor"}`)
-        : t("common.chooseMember")
-    )}</option>
-  `;
-  memberOptions.forEach(memberName => {
-    memberSelect.innerHTML += `
-      <option value="${escapeHtml(memberName)}">${escapeHtml(memberName)}</option>
-    `;
-  });
-  memberSelect.value = memberOptions.includes(selectedMember) ? selectedMember : "";
-  memberSelect.disabled = !memberOptions.length;
-
-  if (!availableRoles.length) {
-    helper.textContent = t("projectPage.helperAddMemberFirst", { projectName: project.name });
+  const submitter = document.getElementById("transactionSubmitter");
+  const currentUser = getCurrentUser();
+  if (!currentUser) {
+    submitter.textContent = "Sign in to submit an expense.";
+    helper.textContent = "Your signed-in account is required to submit an expense.";
     button.disabled = true;
     return;
   }
-
-  if (!memberOptions.length) {
-    helper.textContent = t("projectPage.helperNoAssignedRole", {
-      memberType: getMemberTypeLabel(resolvedRole)
-    });
-    button.disabled = true;
-    return;
-  }
-
-  helper.textContent = t("projectPage.helperOnlyAssigned", {
-    memberType: getMemberTypeLabel(resolvedRole),
-    projectName: project.name
-  });
+  submitter.textContent = `${currentUser.name} (${currentUser.role})`;
+  helper.textContent = `This expense will be submitted as ${currentUser.name}.`;
   button.disabled = false;
 }
 
 function getRecentPaidToNames() {
   // Keep the latest occurrence of each name so suggestions reflect the most
   // recently used vendors/persons, while preserving the user's original casing.
-  const seenNames = new Set();
-  return getPageTransactions()
+  const names = getPageTransactions()
     .slice()
     .sort((first, second) => new Date(second.createdAt || 0) - new Date(first.createdAt || 0))
     .map(transaction => String(transaction.receiver || "").trim())
-    .filter(name => {
-      const key = name.toLocaleLowerCase();
-      if (!name || seenNames.has(key)) return false;
-      seenNames.add(key);
-      return true;
-    });
+    .filter(Boolean);
+  return ExpenseHelper.uniquePaidToSuggestions([
+    ...ExpenseHelper.getKnownPaidToNames(),
+    ...names
+  ]);
+}
+
+async function loadReceiverNameRegistry() {
+  try {
+    const response = await fetch("receiver-names.json", { cache: "no-store" });
+    if (!response.ok) throw new Error("Receiver-name registry could not be loaded.");
+    ExpenseHelper.setRegistry(await response.json());
+    renderRecentPaidToNames();
+  } catch (error) {
+    // Saving remains safe because the server independently loads this registry.
+    console.warn(error.message);
+  }
 }
 
 function renderRecentPaidToNames() {
@@ -325,9 +293,9 @@ function renderRecentPaidToNames() {
   const paidToInput = document.getElementById("transactionPaidTo");
   if (!paidToNames || !paidToInput) return;
 
-  const query = paidToInput.value.trim().toLocaleLowerCase();
+  const query = ExpenseHelper.canonical(paidToInput.value);
   const matchingNames = query
-    ? getRecentPaidToNames().filter(name => name.toLocaleLowerCase().startsWith(query))
+    ? getRecentPaidToNames().filter(name => ExpenseHelper.canonical(name).startsWith(query))
     : [];
 
   paidToNames.innerHTML = matchingNames
@@ -387,7 +355,7 @@ function renderFilters() {
         ...getProjectMemberNamesForPage("Investor"),
         ...getProjectMemberNamesForPage("Supervisor")
       ]);
-  const paidToOptions = uniqueStrings(pageTransactions.map(tx => tx.receiver));
+  const paidToOptions = ExpenseHelper.uniquePaidToSuggestions(pageTransactions.map(tx => tx.receiver));
 
   roleFilter.innerHTML = `<option value="">${escapeHtml(t("common.allRoles"))}</option>`;
   roleOptions.forEach(memberType => {
@@ -411,7 +379,7 @@ function renderFilters() {
       <option value="${escapeHtml(name)}">${escapeHtml(name)}</option>
     `;
   });
-  paidToFilter.value = paidToOptions.includes(selectedPaidTo) ? selectedPaidTo : "";
+  paidToFilter.value = paidToOptions.find(name => ExpenseHelper.canonical(name) === ExpenseHelper.canonical(selectedPaidTo)) || "";
 }
 
 function getSelectedBillFile() {
@@ -852,9 +820,7 @@ function editPendingTransaction(id) {
   if (!tx) return;
   editingPendingTransaction = tx;
   const member = document.getElementById("editPendingTransactionMember");
-  const names = getAssignedMemberNames(tx.memberType);
-  member.innerHTML = names.map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join("");
-  member.value = names.includes(tx.memberName) ? tx.memberName : names[0] || "";
+  member.textContent = tx.memberName || "Current signed-in user";
   document.getElementById("editPendingTransactionPaidTo").value = tx.receiver || "";
   document.getElementById("editPendingTransactionDetails").value = tx.details || "";
   document.getElementById("editPendingTransactionAmount").value = tx.amount || "";
@@ -870,14 +836,13 @@ async function savePendingTransactionEdit() {
   const tx = editingPendingTransaction;
   if (!tx) return;
   const helper = document.getElementById("editPendingTransactionHelper");
-  const memberName = document.getElementById("editPendingTransactionMember").value;
-  const receiver = document.getElementById("editPendingTransactionPaidTo").value.trim();
+  const receiver = ExpenseHelper.canonicalPaidTo(document.getElementById("editPendingTransactionPaidTo").value);
   const details = document.getElementById("editPendingTransactionDetails").value.trim();
   const amount = Number(document.getElementById("editPendingTransactionAmount").value);
   const dateValue = document.getElementById("editPendingTransactionDateTime").value;
   const billFile = document.getElementById("editPendingTransactionBill").files?.[0];
   const clearBillImage = document.getElementById("editPendingTransactionRemoveBill").checked;
-  if (!memberName || !receiver || !Number.isFinite(amount) || amount <= 0 || !dateValue) {
+  if (!receiver || !Number.isFinite(amount) || amount <= 0 || !dateValue) {
     helper.textContent = "Name, paid to, positive amount, and transaction date and time are required.";
     return;
   }
@@ -887,7 +852,7 @@ async function savePendingTransactionEdit() {
     const response = await fetch(`${API_BASE_URL}/api/pending-transactions/${encodeURIComponent(tx.id)}/edit`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ transaction: {
-        memberName, receiver, details, amount, billImage, clearBillImage,
+        receiver, details, amount, billImage, clearBillImage,
         createdAt: new Date(dateValue).toISOString()
       } })
     });
@@ -905,13 +870,15 @@ function getFilteredTransactions() {
   const roleFilter = document.getElementById("filterRole").value;
   const memberFilter = document.getElementById("filterMember").value;
   const paidToFilter = document.getElementById("filterPaidTo").value;
+  const expenseKeyword = document.getElementById("filterExpenseKeyword").value;
   return getPageTransactions().filter(tx => {
     const actorType = getTransactionActorType(tx);
     const actorName = getTransactionActorName(tx);
     const matchesRole = roleFilter ? actorType === roleFilter : true;
     const matchesMember = memberFilter ? actorName === memberFilter : true;
-    const matchesPaidTo = paidToFilter ? tx.receiver === paidToFilter : true;
-    return matchesRole && matchesMember && matchesPaidTo;
+    const matchesPaidTo = paidToFilter ? ExpenseHelper.canonical(tx.receiver) === ExpenseHelper.canonical(paidToFilter) : true;
+    const matchesKeyword = ExpenseHelper.matchesKeyword(tx, expenseKeyword);
+    return matchesRole && matchesMember && matchesPaidTo && matchesKeyword;
   });
 }
 
@@ -1098,30 +1065,21 @@ function renderApprovalHistory(history) {
 }
 
 async function addTransaction() {
-  const memberType = document.getElementById("transactionMemberType").value;
-  const memberName = document.getElementById("transactionMember").value;
-  const receiver = document.getElementById("transactionPaidTo").value.trim();
+  const currentUser = getCurrentUser();
+  const receiver = ExpenseHelper.canonicalPaidTo(document.getElementById("transactionPaidTo").value);
   const details = document.getElementById("transactionDetails").value.trim();
   const amount = Number(document.getElementById("transactionAmount").value);
   const selectedDateTime = document.getElementById("transactionDateTime").value;
   const selectedTimestamp = selectedDateTime ? new Date(selectedDateTime) : null;
-  const assignedNames = getAssignedMemberNames(memberType);
   const billFile = getSelectedBillFile();
 
-  if (!memberType || !memberName || !receiver || !Number.isFinite(amount) || amount <= 0) {
+  if (!currentUser || !receiver || !Number.isFinite(amount) || amount <= 0) {
     showRequestSubmitted(t("projectPage.alertFillTransactionFields"), true);
     return;
   }
 
   if (selectedDateTime && Number.isNaN(selectedTimestamp.getTime())) {
     showRequestSubmitted("Please choose a valid transaction date and time.", true);
-    return;
-  }
-
-  if (!assignedNames.includes(memberName)) {
-    showRequestSubmitted(t("projectPage.alertChooseAssignedMember", {
-      memberType: getMemberTypeLabel(memberType)
-    }), true);
     return;
   }
 
@@ -1137,10 +1095,12 @@ async function addTransaction() {
   const transaction = {
     id: uid(),
     project: project.name,
-    memberType,
-    memberName,
-    investor: memberType === "Investor" ? memberName : "",
-    supervisor: memberType === "Supervisor" ? memberName : "",
+    // The server disregards these actor fields and uses the authenticated
+    // account. They remain for compatibility with older API payloads.
+    memberType: currentUser.role,
+    memberName: currentUser.name,
+    investor: currentUser.role === "Investor" ? currentUser.name : "",
+    supervisor: currentUser.role === "Supervisor" ? currentUser.name : "",
     receiver,
     details,
     amount,
@@ -1291,7 +1251,6 @@ document.querySelector(".project-section-nav").addEventListener("click", event =
   if (button) showProjectSection(button.dataset.projectSectionTarget);
 });
 document.getElementById("addProjectMemberButton").addEventListener("click", addProjectMember);
-document.getElementById("transactionMemberType").addEventListener("change", renderTransactionForm);
 document.getElementById("transactionPaidTo").addEventListener("input", renderRecentPaidToNames);
 document.getElementById("transactionPaidTo").addEventListener("blur", () => {
   window.setTimeout(() => { document.getElementById("recentPaidToNames").hidden = true; }, 150);
@@ -1316,6 +1275,7 @@ document.getElementById("filterRole").addEventListener("change", () => {
 });
 document.getElementById("filterMember").addEventListener("change", renderTransactions);
 document.getElementById("filterPaidTo").addEventListener("change", renderTransactions);
+document.getElementById("filterExpenseKeyword").addEventListener("input", renderTransactions);
 document.getElementById("exportTransactionsPdf").addEventListener("click", exportTransactionsToPdf);
 document.getElementById("transactionBill").addEventListener("change", updateBillFileName);
 document.getElementById("transactionAmount").addEventListener("keydown", event => {
@@ -1412,6 +1372,7 @@ window.addEventListener("app-languagechange", renderAll);
 
 window.sessionReady.then(isAuthenticated => {
   if (!isAuthenticated) return;
+  loadReceiverNameRegistry();
   checkDatabaseStatus();
   return hydrateWorkspaceFromDatabase(API_BASE_URL)
     .then(() => {

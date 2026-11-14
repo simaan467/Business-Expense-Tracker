@@ -28,6 +28,7 @@ const bcrypt = require("bcrypt");
 const { randomInt, randomUUID, randomBytes, createHash } = require("crypto");
 const jwt = require("jsonwebtoken");
 const nodemailer = require("nodemailer");
+const expenseHelper = require("./expense-helper");
 const jwtSecret = process.env.JWT_SECRET;
 
 function isTransientDatabaseError(error) {
@@ -179,6 +180,19 @@ async function ensureSchema() {
       created_at timestamptz NOT NULL DEFAULT now()
     )
   `);
+  // MCP credentials are per-user, revocable, and stored only as hashes. This
+  // avoids a shared service token accidentally exposing every user's projects.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS mcp_access_tokens (
+      id uuid PRIMARY KEY,
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash text NOT NULL UNIQUE,
+      label text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      last_used_at timestamptz,
+      revoked_at timestamptz
+    )
+  `);
 
   // Perform historical-name synchronization in the database so every app
   // instance applies it whenever a profile name changes.
@@ -263,6 +277,7 @@ function parseCookies(req) {
   }));
 }
 function hashRefreshToken(token) { return createHash("sha256").update(token).digest("hex"); }
+function hashMcpToken(token) { return createHash("sha256").update(token).digest("hex"); }
 function setRefreshCookie(res, token) {
   const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
   res.setHeader("Set-Cookie", `refreshToken=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 24 * 60 * 60}${secure}`);
@@ -277,6 +292,142 @@ function getAuthenticatedUser(req) {
   const token = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "");
   if (!token || !jwtSecret) return null;
   try { return jwt.verify(token, jwtSecret); } catch { return null; }
+}
+// Remote MCP clients cannot use the browser's short-lived JWT. A dedicated
+// bearer token maps to one portal member, so tools inherit app permissions.
+async function getMcpUser(req) {
+  const suppliedToken = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+  if (!suppliedToken) return null;
+  const result = await pool.query("select u.id,u.name,u.mobile,u.role,t.id token_id from mcp_access_tokens t join users u on u.id=t.user_id where t.token_hash=$1 and t.revoked_at is null", [hashMcpToken(suppliedToken)]);
+  if (!result.rows.length) return null;
+  await pool.query("update mcp_access_tokens set last_used_at=now() where id=$1", [result.rows[0].token_id]);
+  return result.rows[0];
+}
+function mcpResult(id, result) { return { jsonrpc: "2.0", id, result }; }
+function mcpError(id, code, message) { return { jsonrpc: "2.0", id: id ?? null, error: { code, message } }; }
+function mcpText(value) { return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }] }; }
+const mcpTools = [
+  { name: "list_projects", description: "List projects the authenticated portal member can access, including members and total investment.", inputSchema: { type: "object", properties: {} } },
+  { name: "list_transactions", description: "List approved expense transactions. Optionally filter by exact project name and an expense keyword; known aliases such as patrol/petrol match each other.", inputSchema: { type: "object", properties: { project: { type: "string" }, keyword: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 100 } } } },
+  { name: "list_pending_transactions", description: "List pending expense approvals, optionally for one exact project name.", inputSchema: { type: "object", properties: { project: { type: "string" } } } },
+  { name: "get_project_summary", description: "Get investment, approved-expense, balance, and pending-expense totals for one accessible project.", inputSchema: { type: "object", properties: { project: { type: "string" } }, required: ["project"] } },
+  { name: "summarize_expenses_by_person", description: "Summarize approved expenses submitted by one person in one accessible project.", inputSchema: { type: "object", properties: { project: { type: "string" }, person: { type: "string" } }, required: ["project", "person"] } },
+  { name: "add_expense", description: "Submit a new expense for approval. This never posts directly to the ledger; investors must approve it first.", inputSchema: { type: "object", properties: { project: { type: "string" }, amount: { type: "number", exclusiveMinimum: 0 }, paidTo: { type: "string" }, details: { type: "string" }, date: { type: "string", description: "ISO-8601 date or date-time" } }, required: ["project", "amount", "paidTo", "details", "date"] } },
+  { name: "approve_pending_transaction", description: "Approve one eligible pending expense request. Only assigned eligible project investors may approve.", inputSchema: { type: "object", properties: { requestId: { type: "string" } }, required: ["requestId"] } },
+  { name: "approve_all_pending_transactions", description: "Approve every pending expense request in one project for which the authenticated user is an eligible investor. It never deletes or denies requests.", inputSchema: { type: "object", properties: { project: { type: "string" } }, required: ["project"] } }
+];
+async function getMcpProfile(user) {
+  const result = await pool.query("select name,mobile,role from users where mobile=$1", [user.mobile]);
+  if (!result.rows.length) throw new Error("The MCP user no longer exists in the portal.");
+  return result.rows[0];
+}
+async function approveMcpPendingTransaction(user, requestId) {
+  const profile = await getMcpProfile(user);
+  if (profile.role !== "Investor") throw new Error("Only an investor can approve an expense request.");
+  const client = await connectWithRetry();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query("select * from pending_transactions where id=$1 for update", [requestId]);
+    const row = result.rows[0];
+    if (!row || row.status !== "pending") throw new Error("Pending expense request not found.");
+    const access = await client.query("select 1 from projects p join project_assignments a on a.project_id=p.id where p.name=$1 and a.member_mobile=$2 and a.role='Investor'", [row.project, user.mobile]);
+    const eligible = Array.isArray(row.eligible_approvers) ? row.eligible_approvers : [];
+    const approvedBy = Array.isArray(row.approved_by) ? row.approved_by : [];
+    const approvalHistory = Array.isArray(row.approval_history) ? row.approval_history : [];
+    if (!access.rows.length || !eligible.some(member => String(member).toLowerCase() === profile.name.toLowerCase())) throw new Error("This user is not an eligible investor for the request.");
+    if (approvedBy.some(member => String(member).toLowerCase() === profile.name.toLowerCase())) throw new Error("This request was already approved by this user.");
+    approvedBy.push(profile.name);
+    approvalHistory.push({ name: profile.name, approvedAt: new Date().toISOString() });
+    const approved = approvedBy.length >= row.required_approvals;
+    const updated = await client.query("update pending_transactions set approved_by=$2::jsonb, approval_history=$3::jsonb, status=$4, approved_at=case when $4='approved' then now() else null end where id=$1 returning *", [requestId, JSON.stringify(approvedBy), JSON.stringify(approvalHistory), approved ? "approved" : "pending"]);
+    if (approved) await finalizePendingTransaction(client, updated.rows[0]);
+    await client.query("COMMIT");
+    return { requestId, approved, transaction: toPendingClient(updated.rows[0]) };
+  } catch (error) { await client.query("ROLLBACK"); throw error; } finally { client.release(); }
+}
+async function addMcpExpense(user, args) {
+  const profile = await getMcpProfile(user);
+  const project = String(args.project || "").trim(), receiver = expenseHelper.canonicalPaidTo(args.paidTo), details = String(args.details || "").trim(), amount = Number(args.amount);
+  const createdAt = new Date(args.date);
+  if (!project || !receiver || !details || !Number.isFinite(amount) || amount <= 0 || Number.isNaN(createdAt.getTime())) throw new Error("project, positive amount, paidTo, details, and a valid date are required.");
+  const projectAccess = await pool.query("select p.id from projects p join project_assignments a on a.project_id=p.id where p.name=$1 and a.member_mobile=$2", [project, user.mobile]);
+  if (!projectAccess.rows.length) throw new Error("Project not found or not assigned to this MCP user.");
+  const approvers = await pool.query("select member_name from project_assignments where project_id=$1 and role='Investor' and member_mobile<>$2", [projectAccess.rows[0].id, user.mobile]);
+  const eligibleApprovers = approvers.rows.map(row => row.member_name), requiredApprovals = Math.ceil(eligibleApprovers.length / 2), id = randomUUID();
+  const client = await connectWithRetry();
+  try {
+    await client.query("BEGIN");
+    await client.query("insert into pending_transactions (id,project,member_type,member_name,investor,supervisor,receiver,details,amount,created_at,proposer_name,eligible_approvers,approved_by,required_approvals,status) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,'[]'::jsonb,$13,$14)", [id, project, profile.role, profile.name, profile.role === "Investor" ? profile.name : "", profile.role === "Supervisor" ? profile.name : "", receiver, details, amount, createdAt.toISOString(), profile.name, JSON.stringify(eligibleApprovers), requiredApprovals, requiredApprovals === 0 ? "approved" : "pending"]);
+    const result = await client.query("select * from pending_transactions where id=$1 for update", [id]);
+    if (result.rows[0].status === "approved") await finalizePendingTransaction(client, result.rows[0]);
+    await client.query("COMMIT");
+    return { submitted: true, transaction: toPendingClient(result.rows[0]) };
+  } catch (error) { await client.query("ROLLBACK"); throw error; } finally { client.release(); }
+}
+async function callMcpTool(user, name, args = {}) {
+  if (name === "list_projects") {
+    const result = await pool.query(`select p.id,p.name,p.created_at,coalesce((select sum(i.amount) from investments i where i.project_id=p.id),0) total_invested,coalesce(json_agg(json_build_object('name',a.member_name,'mobile',a.member_mobile,'role',a.role)) filter (where a.member_mobile is not null),'[]'::json) members from projects p join project_assignments mine on mine.project_id=p.id and mine.member_mobile=$1 left join project_assignments a on a.project_id=p.id group by p.id order by p.created_at asc`, [user.mobile]);
+    return result.rows.map(row => ({ id: row.id, name: row.name, createdAt: row.created_at, totalInvested: Number(row.total_invested), members: row.members }));
+  }
+  const project = String(args.project || "").trim();
+  if (name === "list_transactions") {
+    const limit = Math.min(Math.max(Number(args.limit) || 50, 1), 100);
+    const result = await pool.query(project ? "select t.* from transactions t join projects p on p.name=t.project join project_assignments a on a.project_id=p.id where a.member_mobile=$1 and t.project=$2 order by t.created_at desc limit $3" : "select t.* from transactions t join projects p on p.name=t.project join project_assignments a on a.project_id=p.id where a.member_mobile=$1 order by t.created_at desc limit $2", project ? [user.mobile, project, limit] : [user.mobile, limit]);
+    const keyword = String(args.keyword || "").trim();
+    return result.rows.map(toClient).filter(transaction => expenseHelper.matchesKeyword(transaction, keyword));
+  }
+  if (name === "list_pending_transactions") {
+    const result = await pool.query(project ? "select pt.* from pending_transactions pt join projects p on p.name=pt.project join project_assignments a on a.project_id=p.id where a.member_mobile=$1 and pt.project=$2 and pt.status='pending' order by pt.created_at desc" : "select pt.* from pending_transactions pt join projects p on p.name=pt.project join project_assignments a on a.project_id=p.id where a.member_mobile=$1 and pt.status='pending' order by pt.created_at desc", project ? [user.mobile, project] : [user.mobile]);
+    return result.rows.map(toPendingClient);
+  }
+  if (name === "get_project_summary") {
+    if (!project) throw new Error("project is required.");
+    const access = await pool.query("select p.id from projects p join project_assignments a on a.project_id=p.id where p.name=$1 and a.member_mobile=$2", [project, user.mobile]);
+    if (!access.rows.length) throw new Error("Project not found or not assigned to this MCP user.");
+    const totals = await pool.query("select coalesce((select sum(amount) from investments where project_id=$1),0) invested,coalesce((select sum(amount) from transactions where project=$2),0) spent,coalesce((select sum(amount) from pending_transactions where project=$2 and status='pending'),0) pending_spend", [access.rows[0].id, project]);
+    const row = totals.rows[0];
+    return { project, totalInvested: Number(row.invested), approvedExpenses: Number(row.spent), availableBalance: Number(row.invested) - Number(row.spent), pendingExpenses: Number(row.pending_spend) };
+  }
+  if (name === "summarize_expenses_by_person") {
+    const person = String(args.person || "").trim();
+    if (!project || !person) throw new Error("project and person are required.");
+    const result = await pool.query("select count(*) expense_count,coalesce(sum(t.amount),0) total_amount,min(t.created_at) first_expense_at,max(t.created_at) last_expense_at from transactions t join projects p on p.name=t.project join project_assignments a on a.project_id=p.id where a.member_mobile=$1 and t.project=$2 and lower(t.member_name)=lower($3)", [user.mobile, project, person]);
+    const row = result.rows[0];
+    return { project, person, expenseCount: Number(row.expense_count), totalExpenses: Number(row.total_amount), firstExpenseAt: row.first_expense_at, lastExpenseAt: row.last_expense_at };
+  }
+  if (name === "add_expense") return addMcpExpense(user, args);
+  if (name === "approve_pending_transaction") return approveMcpPendingTransaction(user, String(args.requestId || "").trim());
+  if (name === "approve_all_pending_transactions") {
+    if (!project) throw new Error("project is required.");
+    const profile = await getMcpProfile(user);
+    if (profile.role !== "Investor") throw new Error("Only an investor can approve expense requests.");
+    const result = await pool.query("select pt.id from pending_transactions pt join projects p on p.name=pt.project join project_assignments a on a.project_id=p.id where pt.project=$1 and pt.status='pending' and a.member_mobile=$2 and a.role='Investor' and exists (select 1 from jsonb_array_elements_text(pt.eligible_approvers) name where lower(name)=lower($3)) and not exists (select 1 from jsonb_array_elements_text(pt.approved_by) name where lower(name)=lower($3)) order by pt.created_at asc", [project, user.mobile, profile.name]);
+    const approved = [], failed = [];
+    for (const row of result.rows) {
+      try { approved.push(await approveMcpPendingTransaction(user, row.id)); }
+      catch (error) { failed.push({ requestId: row.id, error: error.message || "Approval failed." }); }
+    }
+    return { project, eligibleRequestsFound: result.rows.length, approved, failed };
+  }
+  throw new Error(`Unknown tool: ${name}`);
+}
+async function handleMcp(req, res) {
+  if (req.method !== "POST") { res.setHeader("Allow", "POST"); sendJson(res, 405, mcpError(null, -32600, "MCP endpoint accepts POST only.")); return; }
+  const user = await getMcpUser(req);
+  if (!user) { res.setHeader("WWW-Authenticate", "Bearer"); sendJson(res, 401, mcpError(null, -32001, "Valid MCP bearer credentials are required.")); return; }
+  let message;
+  try { message = JSON.parse(await readBody(req)); } catch { sendJson(res, 400, mcpError(null, -32700, "Invalid JSON.")); return; }
+  const { id, method, params = {} } = message;
+  if (method === "initialize") { sendJson(res, 200, mcpResult(id, { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "earthnest-developers", version: "1.0.0" } })); return; }
+  if (method === "notifications/initialized") { res.writeHead(202); res.end(); return; }
+  if (method === "ping") { sendJson(res, 200, mcpResult(id, {})); return; }
+  if (method === "tools/list") { sendJson(res, 200, mcpResult(id, { tools: mcpTools })); return; }
+  if (method === "tools/call") {
+    try { sendJson(res, 200, mcpResult(id, mcpText(await callMcpTool(user, params.name, params.arguments)))); }
+    catch (error) { sendJson(res, 200, mcpResult(id, { content: [{ type: "text", text: error.message || "Tool failed." }], isError: true })); }
+    return;
+  }
+  sendJson(res, 404, mcpError(id, -32601, "Method not found."));
 }
 function canAccessProject(user, projectId) {
   return pool.query("select 1 from project_assignments where project_id=$1 and member_mobile=$2", [projectId, user.mobile]);
@@ -366,6 +517,30 @@ async function handleApi(req, res, url) {
   if (!isPublicAuthRoute && !currentUser) { sendJson(res, 401, { error: "Please sign in again." }); return; }
   if (req.method === "GET" && url.pathname === "/api/auth/session") {
     sendJson(res, 200, { authenticated: true, user: { id: currentUser.id, name: currentUser.name, role: currentUser.role, mobile: currentUser.mobile, email: currentUser.email } });
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/api/mcp/tokens") {
+    const result = await pool.query("select id,label,created_at,last_used_at,revoked_at from mcp_access_tokens where user_id=$1 order by created_at desc", [currentUser.id]);
+    sendJson(res, 200, result.rows.map(row => ({ id: row.id, label: row.label, createdAt: row.created_at, lastUsedAt: row.last_used_at, revokedAt: row.revoked_at })));
+    return;
+  }
+  if (req.method === "POST" && url.pathname === "/api/mcp/tokens") {
+    const { label } = JSON.parse(await readBody(req));
+    const tokenLabel = String(label || "").trim();
+    if (!tokenLabel || tokenLabel.length > 80) { sendJson(res, 400, { error: "Give this MCP token a label of up to 80 characters." }); return; }
+    const token = randomBytes(48).toString("base64url");
+    const id = randomUUID();
+    await pool.query("insert into mcp_access_tokens (id,user_id,token_hash,label) values ($1,$2,$3,$4)", [id, currentUser.id, hashMcpToken(token), tokenLabel]);
+    // This is the only time the raw bearer token is returned. The database
+    // stores a hash, so it cannot be recovered later.
+    sendJson(res, 201, { id, label: tokenLabel, token });
+    return;
+  }
+  if (req.method === "DELETE" && /^\/api\/mcp\/tokens\/[^/]+$/.test(url.pathname)) {
+    const tokenId = decodeURIComponent(url.pathname.split("/")[4]);
+    const result = await pool.query("update mcp_access_tokens set revoked_at=now() where id=$1 and user_id=$2 and revoked_at is null returning id", [tokenId, currentUser.id]);
+    if (!result.rows.length) { sendJson(res, 404, { error: "Active MCP token not found." }); return; }
+    sendJson(res, 200, { ok: true });
     return;
   }
   if (req.method === "POST" && url.pathname === "/api/profile") {
@@ -559,7 +734,7 @@ async function handleApi(req, res, url) {
     if (action === "delete") { await pool.query("delete from pending_transactions where id=$1", [row.id]); sendJson(res, 200, { ok: true }); return; }
     const tx = body.transaction || {};
     const transactionDate = new Date(tx.createdAt);
-    if (!tx.memberName || !tx.receiver || !Number.isFinite(Number(tx.amount)) || Number(tx.amount) <= 0 || Number.isNaN(transactionDate.getTime())) { sendJson(res, 400, { error: "Name, recipient, positive amount, and transaction date and time are required." }); return; }
+    if (!tx.receiver || !Number.isFinite(Number(tx.amount)) || Number(tx.amount) <= 0 || Number.isNaN(transactionDate.getTime())) { sendJson(res, 400, { error: "Recipient, positive amount, and transaction date and time are required." }); return; }
     const member = await pool.query("select 1 from projects p join project_assignments a on a.project_id=p.id where p.name=$1 and a.role=$2 and a.member_name=$3", [row.project, row.member_type, tx.memberName]);
     if (!member.rows.length) { sendJson(res, 400, { error: "Choose an assigned project member with the same role." }); return; }
     const hasNewBill = Boolean(tx.billImage?.dataUrl);
@@ -567,8 +742,8 @@ async function handleApi(req, res, url) {
     const billType = hasNewBill ? tx.billImage.type : (tx.clearBillImage ? null : row.bill_type);
     const billDataUrl = hasNewBill ? tx.billImage.dataUrl : (tx.clearBillImage ? null : row.bill_data_url);
     const updated = await pool.query(
-      "update pending_transactions set member_name=$2,investor=case when member_type='Investor' then $2 else investor end,supervisor=case when member_type='Supervisor' then $2 else supervisor end,receiver=$3,details=$4,amount=$5,bill_name=$6,bill_type=$7,bill_data_url=$8,created_at=$9,approved_by='[]'::jsonb,approval_history='[]'::jsonb,approved_at=null where id=$1 returning *",
-      [row.id, tx.memberName, tx.receiver.trim(), String(tx.details || "").trim(), tx.amount, billName, billType, billDataUrl, transactionDate.toISOString()]
+      "update pending_transactions set receiver=$2,details=$3,amount=$4,bill_name=$5,bill_type=$6,bill_data_url=$7,created_at=$8,approved_by='[]'::jsonb,approval_history='[]'::jsonb,approved_at=null where id=$1 returning *",
+      [row.id, expenseHelper.canonicalPaidTo(tx.receiver), String(tx.details || "").trim(), tx.amount, billName, billType, billDataUrl, transactionDate.toISOString()]
     );
     sendJson(res, 200, { ok: true, transaction: toPendingClient(updated.rows[0]) }); return;
   }
@@ -846,7 +1021,7 @@ async function handleApi(req, res, url) {
     const approverResult = await pool.query("select member_name from project_assignments where project_id=$1 and role='Investor' and member_mobile<>$2", [projectAccess.rows[0].id, currentUser.mobile]);
     const investorNames = approverResult.rows.map(row => row.member_name);
     const proposerName = currentUser.name;
-    if (!tx.id || !tx.project || !tx.memberType || !tx.memberName || !tx.receiver || !Number.isFinite(Number(tx.amount)) || Number(tx.amount) <= 0 || !proposerName) {
+    if (!tx.id || !tx.project || !tx.receiver || !Number.isFinite(Number(tx.amount)) || Number(tx.amount) <= 0 || !proposerName) {
       sendJson(res, 400, { error: "A complete transaction and proposer are required." }); return;
     }
     const transactionDate = tx.createdAt ? new Date(tx.createdAt) : new Date();
@@ -860,7 +1035,7 @@ async function handleApi(req, res, url) {
       await client.query("BEGIN");
       await client.query(
         "insert into pending_transactions (id,project,member_type,member_name,investor,supervisor,receiver,details,amount,bill_name,bill_type,bill_data_url,created_at,proposer_name,eligible_approvers,approved_by,required_approvals,status) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,'[]'::jsonb,$16,$17) on conflict (id) do nothing",
-        [tx.id, tx.project, tx.memberType, tx.memberName, tx.investor || "", tx.supervisor || "", tx.receiver, String(tx.details || "").trim(), tx.amount, tx.billImage?.name || null, tx.billImage?.type || null, tx.billImage?.dataUrl || null, transactionDate.toISOString(), proposerName, JSON.stringify(eligibleApprovers), requiredApprovals, requiredApprovals === 0 ? "approved" : "pending"]
+        [tx.id, tx.project, currentUser.role, currentUser.name, currentUser.role === "Investor" ? currentUser.name : "", currentUser.role === "Supervisor" ? currentUser.name : "", expenseHelper.canonicalPaidTo(tx.receiver), String(tx.details || "").trim(), tx.amount, tx.billImage?.name || null, tx.billImage?.type || null, tx.billImage?.dataUrl || null, transactionDate.toISOString(), proposerName, JSON.stringify(eligibleApprovers), requiredApprovals, requiredApprovals === 0 ? "approved" : "pending"]
       );
       const result = await client.query("select * from pending_transactions where id=$1 for update", [tx.id]);
       if (result.rows[0]?.status === "approved") await finalizePendingTransaction(client, result.rows[0]);
@@ -1066,5 +1241,5 @@ if (req.method === "POST" && url.pathname === "/api/auth/reset-password") {
 }
 
 function serveStatic(req, res, url) { const pathname = decodeURIComponent(url.pathname === "/" ? "/welcome.html" : url.pathname); const fullPath = path.normalize(path.join(root, pathname)); if (!fullPath.startsWith(root)) { res.writeHead(403); res.end("Forbidden"); return; } fs.readFile(fullPath, (error, body) => { if (error) { res.writeHead(404); res.end("Not found"); return; } res.writeHead(200, { "Content-Type": types[path.extname(fullPath)] || "application/octet-stream" }); res.end(body); }); }
-const server = http.createServer(async (req, res) => { const url = new URL(req.url, "http://" + (req.headers.host || "127.0.0.1")); try { if (req.headers.origin) { res.setHeader("Access-Control-Allow-Origin", req.headers.origin); res.setHeader("Access-Control-Allow-Credentials", "true"); } if (url.pathname.startsWith("/api/")) console.log(req.method, url.pathname); if (req.method === "OPTIONS") { setCorsHeaders(res); res.writeHead(204); res.end(); return; } if (url.pathname.startsWith("/api/")) { await handleApi(req, res, url); return; } serveStatic(req, res, url); } catch (error) { console.error(error); sendJson(res, 500, { error: error.message || "Server error" }); } });
+const server = http.createServer(async (req, res) => { const url = new URL(req.url, "http://" + (req.headers.host || "127.0.0.1")); try { if (req.headers.origin) { res.setHeader("Access-Control-Allow-Origin", req.headers.origin); res.setHeader("Access-Control-Allow-Credentials", "true"); } if (url.pathname.startsWith("/api/") || url.pathname === "/mcp") console.log(req.method, url.pathname); if (req.method === "OPTIONS") { setCorsHeaders(res); res.writeHead(204); res.end(); return; } if (url.pathname === "/mcp") { await handleMcp(req, res); return; } if (url.pathname.startsWith("/api/")) { await handleApi(req, res, url); return; } serveStatic(req, res, url); } catch (error) { console.error(error); sendJson(res, 500, { error: error.message || "Server error" }); } });
 ensureSchema().then(() => server.listen(port, "0.0.0.0", () => console.log("EARTH NEST DEVELOPERS app running on port " + port))).catch(error => { console.error("Database setup failed:", error); process.exit(1); });

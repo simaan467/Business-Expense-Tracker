@@ -125,17 +125,8 @@
 
           <div class="form-grid">
             <label class="field">
-              <span data-i18n="common.role">Role</span>
-              <select id="transactionMemberType">
-                <option value="" data-i18n="common.chooseRole">Choose role</option>
-              </select>
-            </label>
-
-            <label class="field">
-              <span data-i18n="common.name">Name</span>
-              <select id="transactionMember">
-                <option value="" data-i18n="common.chooseMember">Choose member</option>
-              </select>
+              <span>Submitted by</span>
+              <output id="transactionSubmitter">Loading your account…</output>
             </label>
 
             <label class="field">
@@ -283,6 +274,11 @@
               <option value="" data-i18n="common.allPaidTo">All Paid To</option>
             </select>
           </label>
+
+          <label class="field">
+            <span>Expense keyword</span>
+            <input id="filterExpenseKeyword" type="search" placeholder="e.g. petrol or patrol" />
+          </label>
         </div>
       </section>
 
@@ -371,7 +367,7 @@
         <button type="button" class="bill-modal-close" id="editPendingTransactionClose">Close</button>
       </div>
       <div class="form-grid">
-        <label class="field"><span>Name</span><select id="editPendingTransactionMember"></select></label>
+        <label class="field"><span>Submitted by</span><output id="editPendingTransactionMember"></output></label>
         <label class="field"><span>Paid To</span><input type="text" id="editPendingTransactionPaidTo" /></label>
         <label class="field"><span>Amount</span><input type="number" id="editPendingTransactionAmount" min="0.01" step="0.01" /></label>
         <label class="field field-details"><span>Details</span><textarea id="editPendingTransactionDetails" rows="3"></textarea></label>
@@ -387,6 +383,7 @@
   </div>
 
   <script src="common.js?v=20261009brand-refresh"></script>
+  <script src="expense-helper.js?v=20261114expense-helper"></script>
   <script src="node_modules/jspdf/dist/jspdf.umd.min.js"></script>
   <script src="project-page.js?v=20261009project-refresh"></script>
 </body>
