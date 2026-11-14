@@ -13,6 +13,8 @@ services:
         sync: false
       - key: JWT_SECRET
         sync: false
+      - key: PUBLIC_BASE_URL
+        value: https://earthnestdevelopers.onrender.com
       - key: SMTP_HOST
         sync: false
       - key: SMTP_PORT

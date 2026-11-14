@@ -193,6 +193,11 @@ async function ensureSchema() {
       revoked_at timestamptz
     )
   `);
+  // OAuth records are used only for remote MCP clients. Authorization codes
+  // and refresh tokens are stored as hashes, just like the legacy MCP keys.
+  await pool.query(`CREATE TABLE IF NOT EXISTS oauth_clients (client_id text PRIMARY KEY, redirect_uris jsonb NOT NULL, metadata jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS oauth_authorization_codes (code_hash text PRIMARY KEY, client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE, user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE, redirect_uri text NOT NULL, code_challenge text NOT NULL, resource text NOT NULL, expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (token_hash text PRIMARY KEY, client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE, user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE, resource text NOT NULL, expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`);
 
   // Perform historical-name synchronization in the database so every app
   // instance applies it whenever a profile name changes.
@@ -270,6 +275,27 @@ function sendJson(res, status, body) { setCorsHeaders(res); res.writeHead(status
 function signAccessToken(user) {
   return jwt.sign({ id: user.id, name: user.name, role: user.role, mobile: user.mobile, email: user.email }, jwtSecret, { expiresIn: "8h" });
 }
+function getPublicBaseUrl(req) {
+  const configured = String(process.env.PUBLIC_BASE_URL || "").trim().replace(/\/$/, "");
+  if (configured) return configured;
+  const protocol = String(req.headers["x-forwarded-proto"] || "http").split(",")[0].trim();
+  return `${protocol}://${req.headers.host}`;
+}
+function getMcpResourceUrl(req) { return `${getPublicBaseUrl(req)}/mcp`; }
+function hashOAuthToken(token) { return createHash("sha256").update(token).digest("hex"); }
+function oauthError(res, status, error, description) { sendJson(res, status, { error, error_description: description }); }
+function sendHtml(res, status, body) { res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }); res.end(body); }
+function escapeHtmlText(value) { return String(value || "").replace(/[&<>'\"]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[char]); }
+function redirect(res, location) { res.writeHead(302, { Location: location, "Cache-Control": "no-store" }); res.end(); }
+function appendAuthorizationResponse(redirectUri, params) { const target = new URL(redirectUri); Object.entries(params).forEach(([key, value]) => { if (value) target.searchParams.set(key, value); }); return target.toString(); }
+function isAllowedOAuthRedirectUri(value) {
+  // This authorization server is for the EarthNest Claude connector. Do not
+  // allow arbitrary clients to register a callback and capture a user's code.
+  return ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"].includes(value);
+}
+function signOAuthAccessToken(user, clientId, resource, issuer) {
+  return jwt.sign({ sub: user.id, mobile: user.mobile, name: user.name, role: user.role, client_id: clientId, scope: "mcp", aud: resource }, jwtSecret, { issuer, expiresIn: "1h" });
+}
 function parseCookies(req) {
   return Object.fromEntries(String(req.headers.cookie || "").split(";").map(part => {
     const separator = part.indexOf("=");
@@ -298,6 +324,15 @@ function getAuthenticatedUser(req) {
 async function getMcpUser(req) {
   const suppliedToken = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "");
   if (!suppliedToken) return null;
+  // OAuth access tokens are bound to this specific MCP resource. The legacy
+  // personal tokens remain valid for existing non-Claude connections.
+  try {
+    const claims = jwt.verify(suppliedToken, jwtSecret, { issuer: getPublicBaseUrl(req), audience: getMcpResourceUrl(req) });
+    if (claims?.sub && claims?.scope?.split(" ").includes("mcp")) {
+      const user = await pool.query("select id,name,mobile,role from users where id=$1", [claims.sub]);
+      if (user.rows.length) return user.rows[0];
+    }
+  } catch (_) { /* It may be a legacy opaque MCP token. */ }
   const result = await pool.query("select u.id,u.name,u.mobile,u.role,t.id token_id from mcp_access_tokens t join users u on u.id=t.user_id where t.token_hash=$1 and t.revoked_at is null", [hashMcpToken(suppliedToken)]);
   if (!result.rows.length) return null;
   await pool.query("update mcp_access_tokens set last_used_at=now() where id=$1", [result.rows[0].token_id]);
@@ -306,6 +341,77 @@ async function getMcpUser(req) {
 function mcpResult(id, result) { return { jsonrpc: "2.0", id, result }; }
 function mcpError(id, code, message) { return { jsonrpc: "2.0", id: id ?? null, error: { code, message } }; }
 function mcpText(value) { return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }] }; }
+function readForm(req) { return readBody(req).then(body => Object.fromEntries(new URLSearchParams(body))); }
+function oauthLoginPage(values, error = "") {
+  const hidden = ["client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "resource"].map(name => `<input type="hidden" name="${name}" value="${escapeHtmlText(values[name])}">`).join("");
+  return `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>EarthNest sign in</title><style>body{font-family:system-ui;background:#f5f7f6;margin:0;color:#15261d}.card{max-width:390px;margin:9vh auto;padding:28px;background:#fff;border-radius:12px;box-shadow:0 8px 28px #001a0d20}input,button{box-sizing:border-box;width:100%;padding:11px;margin-top:7px;margin-bottom:15px}button{border:0;border-radius:7px;background:#137a49;color:white;font-weight:700}.error{color:#b42318}</style></head><body><main class="card"><h1>Connect EarthNest</h1><p>Sign in to allow Claude to access only the projects assigned to your account.</p>${error ? `<p class="error">${escapeHtmlText(error)}</p>` : ""}<form method="post" action="/oauth/authorize">${hidden}<label>Mobile number or email<input name="identifier" autocomplete="username" required></label><label>Password<input type="password" name="password" autocomplete="current-password" required></label><button type="submit">Continue</button></form></main></body></html>`;
+}
+async function getOAuthClient(clientId, redirectUri) {
+  const result = await pool.query("select * from oauth_clients where client_id=$1", [clientId]);
+  const client = result.rows[0];
+  if (!client || !Array.isArray(client.redirect_uris) || !client.redirect_uris.includes(redirectUri)) return null;
+  return client;
+}
+async function issueOAuthTokens(user, clientId, resource, issuer) {
+  const refreshToken = randomBytes(48).toString("base64url");
+  await pool.query("insert into oauth_refresh_tokens (token_hash,client_id,user_id,resource,expires_at) values ($1,$2,$3,$4,now() + interval '30 days')", [hashOAuthToken(refreshToken), clientId, user.id, resource]);
+  return { access_token: signOAuthAccessToken(user, clientId, resource, issuer), token_type: "Bearer", expires_in: 3600, refresh_token: refreshToken, scope: "mcp" };
+}
+async function handleOAuth(req, res, url) {
+  const baseUrl = getPublicBaseUrl(req), resource = getMcpResourceUrl(req);
+  if (req.method === "GET" && url.pathname === "/.well-known/oauth-protected-resource") {
+    sendJson(res, 200, { resource, authorization_servers: [baseUrl], scopes_supported: ["mcp"] }); return true;
+  }
+  if (req.method === "GET" && url.pathname === "/.well-known/oauth-authorization-server") {
+    sendJson(res, 200, { issuer: baseUrl, authorization_endpoint: `${baseUrl}/oauth/authorize`, token_endpoint: `${baseUrl}/oauth/token`, registration_endpoint: `${baseUrl}/oauth/register`, response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"], code_challenge_methods_supported: ["S256"], scopes_supported: ["mcp"] }); return true;
+  }
+  if (req.method === "POST" && url.pathname === "/oauth/register") {
+    let metadata; try { metadata = JSON.parse(await readBody(req)); } catch { oauthError(res, 400, "invalid_client_metadata", "Client metadata must be JSON."); return true; }
+    const redirectUris = Array.isArray(metadata.redirect_uris) ? metadata.redirect_uris : [];
+    if (!redirectUris.length || redirectUris.some(uri => !isAllowedOAuthRedirectUri(uri))) { oauthError(res, 400, "invalid_redirect_uri", "Only Claude's OAuth callback URL is allowed."); return true; }
+    const clientId = randomUUID();
+    await pool.query("insert into oauth_clients (client_id,redirect_uris,metadata) values ($1,$2::jsonb,$3::jsonb)", [clientId, JSON.stringify(redirectUris), JSON.stringify(metadata)]);
+    sendJson(res, 201, { client_id: clientId, redirect_uris: redirectUris, token_endpoint_auth_method: "none" }); return true;
+  }
+  if (url.pathname === "/oauth/authorize" && req.method === "GET") {
+    const values = Object.fromEntries(url.searchParams);
+    if (values.response_type !== "code" || values.code_challenge_method !== "S256" || !values.client_id || !values.redirect_uri || !values.state || !values.code_challenge || values.resource !== resource || !await getOAuthClient(values.client_id, values.redirect_uri)) { sendHtml(res, 400, "Invalid OAuth authorization request."); return true; }
+    sendHtml(res, 200, oauthLoginPage(values)); return true;
+  }
+  if (url.pathname === "/oauth/authorize" && req.method === "POST") {
+    const values = await readForm(req);
+    const client = await getOAuthClient(values.client_id, values.redirect_uri);
+    const valid = values.code_challenge_method === "S256" && values.state && values.code_challenge && values.resource === resource && client;
+    if (!valid) { sendHtml(res, 400, "Invalid OAuth authorization request."); return true; }
+    const identifier = String(values.identifier || "").trim(), password = String(values.password || "");
+    const users = await pool.query("select id,name,mobile,role,password_hash from users where lower(email)=lower($1) or mobile=$1", [identifier]);
+    const user = users.rows[0];
+    if (!user || !(await bcrypt.compare(password, user.password_hash))) { sendHtml(res, 401, oauthLoginPage(values, "Invalid sign-in details.")); return true; }
+    const code = randomBytes(48).toString("base64url");
+    await pool.query("insert into oauth_authorization_codes (code_hash,client_id,user_id,redirect_uri,code_challenge,resource,expires_at) values ($1,$2,$3,$4,$5,$6,now() + interval '5 minutes')", [hashOAuthToken(code), values.client_id, user.id, values.redirect_uri, values.code_challenge, resource]);
+    redirect(res, appendAuthorizationResponse(values.redirect_uri, { code, state: values.state, iss: baseUrl })); return true;
+  }
+  if (url.pathname === "/oauth/token" && req.method === "POST") {
+    const form = await readForm(req), grant = form.grant_type;
+    if (grant === "authorization_code") {
+      const result = await pool.query("delete from oauth_authorization_codes where code_hash=$1 returning *", [hashOAuthToken(form.code)]);
+      const code = result.rows[0];
+      const challenge = createHash("sha256").update(String(form.code_verifier || "")).digest("base64url");
+      if (!code || code.expires_at < new Date() || code.client_id !== form.client_id || code.redirect_uri !== form.redirect_uri || code.code_challenge !== challenge) { oauthError(res, 400, "invalid_grant", "Authorization code is invalid or expired."); return true; }
+      const user = (await pool.query("select id,name,mobile,role from users where id=$1", [code.user_id])).rows[0];
+      sendJson(res, 200, await issueOAuthTokens(user, code.client_id, code.resource, baseUrl)); return true;
+    }
+    if (grant === "refresh_token") {
+      const result = await pool.query("delete from oauth_refresh_tokens where token_hash=$1 returning *", [hashOAuthToken(form.refresh_token)]);
+      const token = result.rows[0];
+      if (!token || token.expires_at < new Date() || token.client_id !== form.client_id) { oauthError(res, 400, "invalid_grant", "Refresh token is invalid or expired."); return true; }
+      const user = (await pool.query("select id,name,mobile,role from users where id=$1", [token.user_id])).rows[0];
+      sendJson(res, 200, await issueOAuthTokens(user, token.client_id, token.resource, baseUrl)); return true;
+    }
+    oauthError(res, 400, "unsupported_grant_type", "Use authorization_code or refresh_token."); return true;
+  }
+  return false;
+}
 const mcpTools = [
   { name: "list_projects", description: "List projects the authenticated portal member can access, including members and total investment.", inputSchema: { type: "object", properties: {} } },
   { name: "list_transactions", description: "List approved expense transactions. Optionally filter by exact project name and an expense keyword; known aliases such as patrol/petrol match each other.", inputSchema: { type: "object", properties: { project: { type: "string" }, keyword: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 100 } } } },
@@ -414,7 +520,10 @@ async function callMcpTool(user, name, args = {}) {
 async function handleMcp(req, res) {
   if (req.method !== "POST") { res.setHeader("Allow", "POST"); sendJson(res, 405, mcpError(null, -32600, "MCP endpoint accepts POST only.")); return; }
   const user = await getMcpUser(req);
-  if (!user) { res.setHeader("WWW-Authenticate", "Bearer"); sendJson(res, 401, mcpError(null, -32001, "Valid MCP bearer credentials are required.")); return; }
+  if (!user) {
+    res.setHeader("WWW-Authenticate", `Bearer resource_metadata="${getPublicBaseUrl(req)}/.well-known/oauth-protected-resource", scope="mcp"`);
+    sendJson(res, 401, mcpError(null, -32001, "OAuth sign-in is required.")); return;
+  }
   let message;
   try { message = JSON.parse(await readBody(req)); } catch { sendJson(res, 400, mcpError(null, -32700, "Invalid JSON.")); return; }
   const { id, method, params = {} } = message;
@@ -1241,5 +1350,5 @@ if (req.method === "POST" && url.pathname === "/api/auth/reset-password") {
 }
 
 function serveStatic(req, res, url) { const pathname = decodeURIComponent(url.pathname === "/" ? "/welcome.html" : url.pathname); const fullPath = path.normalize(path.join(root, pathname)); if (!fullPath.startsWith(root)) { res.writeHead(403); res.end("Forbidden"); return; } fs.readFile(fullPath, (error, body) => { if (error) { res.writeHead(404); res.end("Not found"); return; } res.writeHead(200, { "Content-Type": types[path.extname(fullPath)] || "application/octet-stream" }); res.end(body); }); }
-const server = http.createServer(async (req, res) => { const url = new URL(req.url, "http://" + (req.headers.host || "127.0.0.1")); try { if (req.headers.origin) { res.setHeader("Access-Control-Allow-Origin", req.headers.origin); res.setHeader("Access-Control-Allow-Credentials", "true"); } if (url.pathname.startsWith("/api/") || url.pathname === "/mcp") console.log(req.method, url.pathname); if (req.method === "OPTIONS") { setCorsHeaders(res); res.writeHead(204); res.end(); return; } if (url.pathname === "/mcp") { await handleMcp(req, res); return; } if (url.pathname.startsWith("/api/")) { await handleApi(req, res, url); return; } serveStatic(req, res, url); } catch (error) { console.error(error); sendJson(res, 500, { error: error.message || "Server error" }); } });
+const server = http.createServer(async (req, res) => { const url = new URL(req.url, "http://" + (req.headers.host || "127.0.0.1")); try { if (req.headers.origin) { res.setHeader("Access-Control-Allow-Origin", req.headers.origin); res.setHeader("Access-Control-Allow-Credentials", "true"); } if (url.pathname.startsWith("/api/") || url.pathname === "/mcp") console.log(req.method, url.pathname); if (req.method === "OPTIONS") { setCorsHeaders(res); res.writeHead(204); res.end(); return; } if (await handleOAuth(req, res, url)) return; if (url.pathname === "/mcp") { await handleMcp(req, res); return; } if (url.pathname.startsWith("/api/")) { await handleApi(req, res, url); return; } serveStatic(req, res, url); } catch (error) { console.error(error); sendJson(res, 500, { error: error.message || "Server error" }); } });
 ensureSchema().then(() => server.listen(port, "0.0.0.0", () => console.log("EARTH NEST DEVELOPERS app running on port " + port))).catch(error => { console.error("Database setup failed:", error); process.exit(1); });
