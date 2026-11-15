@@ -1222,13 +1222,13 @@ async function handleApi(req, res, url) {
   }
 
   const passwordHash = await bcrypt.hash(password, 10);
-
+  const userId = randomUUID();
   await pool.query(
     `INSERT INTO users
     (id,name,email,mobile,password_hash,role)
     VALUES($1,$2,$3,$4,$5,$6)`,
     [
-      randomUUID(),
+      userId,
       name,
       email,
       mobile,
@@ -1245,7 +1245,7 @@ async function handleApi(req, res, url) {
     [mobile, name, role]
   );
 
-  setRefreshCookie(res, await issueRefreshToken(user.id));
+  setRefreshCookie(res, await issueRefreshToken(userId));
   sendJson(res, 200, {
     success: true,
     message: "Registration Successful"
