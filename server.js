@@ -844,8 +844,10 @@ async function handleApi(req, res, url) {
     const tx = body.transaction || {};
     const transactionDate = new Date(tx.createdAt);
     if (!tx.receiver || !Number.isFinite(Number(tx.amount)) || Number(tx.amount) <= 0 || Number.isNaN(transactionDate.getTime())) { sendJson(res, 400, { error: "Recipient, positive amount, and transaction date and time are required." }); return; }
-    const member = await pool.query("select 1 from projects p join project_assignments a on a.project_id=p.id where p.name=$1 and a.role=$2 and a.member_name=$3", [row.project, row.member_type, tx.memberName]);
-    if (!member.rows.length) { sendJson(res, 400, { error: "Choose an assigned project member with the same role." }); return; }
+    // Only the person who logged the request can edit it. Keep that same
+    // member on the row instead of asking them to pick a name again.
+    const memberName = String(tx.memberName || row.member_name || "").trim();
+    if (memberName.toLowerCase() !== String(row.member_name).toLowerCase()) { sendJson(res, 400, { error: "A pending request stays with the member who logged it." }); return; }
     const hasNewBill = Boolean(tx.billImage?.dataUrl);
     const billName = hasNewBill ? tx.billImage.name : (tx.clearBillImage ? null : row.bill_name);
     const billType = hasNewBill ? tx.billImage.type : (tx.clearBillImage ? null : row.bill_type);

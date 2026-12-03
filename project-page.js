@@ -852,6 +852,7 @@ async function savePendingTransactionEdit() {
     const response = await fetch(`${API_BASE_URL}/api/pending-transactions/${encodeURIComponent(tx.id)}/edit`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ transaction: {
+        memberName: tx.memberName,
         receiver, details, amount, billImage, clearBillImage,
         createdAt: new Date(dateValue).toISOString()
       } })
@@ -886,7 +887,7 @@ function renderTransactions() {
   const tbody = document.getElementById("projectTransactionBody");
   const filteredTotal = document.getElementById("projectFilteredTotal");
   const filtered = getFilteredTransactions();
-  const pageTransactions = filtered;
+  const pageTransactions = filtered.slice().sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
 
   if (!pageTransactions.length) {
     tbody.innerHTML = `
