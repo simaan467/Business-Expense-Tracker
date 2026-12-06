@@ -491,15 +491,39 @@ function openBillPreview(transactionId) {
   openBillPreviewForRecord(tx);
 }
 
+let billPreviewObjectUrl = "";
+
+function billSourceForPreview(dataUrl) {
+  if (!dataUrl || !dataUrl.startsWith("data:")) return dataUrl;
+  const comma = dataUrl.indexOf(",");
+  if (comma === -1) return dataUrl;
+  const mime = (dataUrl.slice(0, comma).match(/data:([^;]+)/) || [])[1] || "image/jpeg";
+  const binary = atob(dataUrl.slice(comma + 1));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return URL.createObjectURL(new Blob([bytes], { type: mime }));
+}
+
 function openBillPreviewForRecord(tx) {
   if (!tx?.billImage?.dataUrl) return;
   const modal = document.getElementById("billPreviewModal");
   const image = document.getElementById("billPreviewImage");
   const title = document.getElementById("billPreviewTitle");
-  image.src = tx.billImage.dataUrl;
+  if (billPreviewObjectUrl) {
+    URL.revokeObjectURL(billPreviewObjectUrl);
+    billPreviewObjectUrl = "";
+  }
+  try {
+    const source = billSourceForPreview(tx.billImage.dataUrl);
+    if (source !== tx.billImage.dataUrl) billPreviewObjectUrl = source;
+    image.src = source;
+  } catch (error) {
+    image.src = tx.billImage.dataUrl;
+  }
   image.alt = tx.billImage.name || "Transaction bill";
   title.textContent = tx.billImage.name || "Bill Image";
   modal.hidden = false;
+  modal.scrollTop = 0;
 }
 
 function closeBillPreview() {
@@ -507,6 +531,10 @@ function closeBillPreview() {
   const image = document.getElementById("billPreviewImage");
   modal.hidden = true;
   image.removeAttribute("src");
+  if (billPreviewObjectUrl) {
+    URL.revokeObjectURL(billPreviewObjectUrl);
+    billPreviewObjectUrl = "";
+  }
 }
 
 function updateBillFileName() {
