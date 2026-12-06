@@ -1,9 +1,16 @@
 const API_BASE_URL = window.location.protocol === "file:" ? "http://127.0.0.1:4173" : "";
 
+function showAuthStatus(message) {
+    const status = document.getElementById("authStatus");
+    if (!status) return;
+    status.textContent = message || "";
+    status.hidden = !message;
+}
+
 const authNotice = sessionStorage.getItem("authNotice");
 if (authNotice) {
     sessionStorage.removeItem("authNotice");
-    window.setTimeout(() => alert(authNotice), 0);
+    showAuthStatus(authNotice);
 }
 
 document.querySelectorAll("[data-password-toggle]").forEach(button => {
@@ -49,13 +56,12 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
             ["investors", "supervisors", "projects", "transactions"].forEach(key => localStorage.removeItem(key));
             localStorage.setItem("currentUser", JSON.stringify(result.user));
             localStorage.setItem("authToken", result.token);
-            alert(result.message);
 
             window.location.href = "index.html";
 
         } else {
 
-            alert(result.error);
+            showAuthStatus(result.error || "Login failed.");
 
         }
 
@@ -63,7 +69,7 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
 
         console.error(err);
 
-        alert("Unable to connect to server.");
+        showAuthStatus("Unable to connect to server.");
 
     }
 

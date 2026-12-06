@@ -1,5 +1,12 @@
 const API_BASE_URL = window.location.protocol === "file:" ? "http://127.0.0.1:4173" : "";
 
+function showAuthStatus(message) {
+    const status = document.getElementById("authStatus");
+    if (!status) return;
+    status.textContent = message || "";
+    status.hidden = !message;
+}
+
 document.querySelectorAll("[data-password-toggle]").forEach(button => {
     button.addEventListener("click", () => {
         const input = document.getElementById(button.dataset.passwordToggle);
@@ -36,18 +43,14 @@ document.getElementById("registerForm").addEventListener("submit", async (e) => 
         const result = await response.json();
 
         if (response.ok) {
-            alert(result.message);
-
             window.location.href = "login.html";
         } else {
-            alert(result.error);
+            showAuthStatus(result.error || "Registration failed.");
         }
-
-        alert(result.message || result.error);
 
     } catch (err) {
         console.error(err);
-        alert("Unable to connect to server.");
+        showAuthStatus("Unable to connect to server.");
     }
 
 });

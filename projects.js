@@ -488,7 +488,6 @@ async function addProject() {
     await saveRemoteProject(newProject, projectMembers);
   } catch (error) {
     showProjectOutcome(error.message || "Project could not be created.", true);
-    alert(error.message || "Project could not be created.");
     return;
   }
   projects.push(newProject);
@@ -508,7 +507,7 @@ function deleteProject(projectId) {
   const project = projects.find(item => String(item.id) === String(projectId));
   if (!project) return;
   const existing = deletionRequests.find(request => String(request.projectId) === String(projectId));
-  if (existing) { alert(`Deletion approval is already pending: ${existing.approvedBy.length} of ${existing.requiredApprovals} member approvals received.`); return; }
+  if (existing) { showProjectOutcome(`Deletion approval is already pending: ${existing.approvedBy.length} of ${existing.requiredApprovals} member approvals received.`, true); return; }
   deletionTargetId = String(projectId);
   const memberCount = (project.investorNames || []).length + (project.supervisorNames || []).length;
   document.getElementById("deleteProjectModalMessage").textContent = `Request deletion of "${project.name}"? This needs approval from ${Math.max(memberCount - 1, 0)} other project member(s).`;
@@ -532,29 +531,29 @@ async function requestProjectDeletion() {
   if (!projectId) return;
   const response = await fetch(`${API_BASE_URL}/api/projects/${encodeURIComponent(projectId)}/deletion-request`, { method: "POST" });
   const result = await response.json();
-  if (!response.ok) { alert(result.error || "Deletion request could not be sent."); return; }
+  if (!response.ok) { showProjectOutcome(result.error || "Deletion request could not be sent.", true); return; }
   closeDeleteProjectModal();
   if (result.deleted) await hydrateWorkspaceFromDatabase(API_BASE_URL);
   await loadDeletionRequests();
   renderAll();
-  alert(result.deleted ? "Project deleted because no other project members need to approve." : "Deletion request sent to all other project members for approval.");
+  showProjectOutcome(result.deleted ? "Project deleted because no other project members need to approve." : "Deletion request sent to all other project members for approval.");
 }
 async function approveProjectDeletion(projectId) {
   const response = await fetch(`${API_BASE_URL}/api/projects/${encodeURIComponent(projectId)}/deletion-request/approve`, { method: "POST" });
   const result = await response.json();
-  if (!response.ok) { alert(result.error || "Approval could not be recorded."); return; }
+  if (!response.ok) { showProjectOutcome(result.error || "Approval could not be recorded.", true); return; }
   await hydrateWorkspaceFromDatabase(API_BASE_URL);
   await loadDeletionRequests();
   refreshState(); renderAll();
-  alert(result.deleted ? "Project deleted after the required investor approvals." : "Your deletion approval was recorded.");
+  showProjectOutcome(result.deleted ? "Project deleted after the required investor approvals." : "Your deletion approval was recorded.");
 }
 async function denyProjectDeletion(projectId) {
   const response = await fetch(`${API_BASE_URL}/api/projects/${encodeURIComponent(projectId)}/deletion-request/deny`, { method: "POST" });
   const result = await response.json();
-  if (!response.ok) { alert(result.error || "Deletion request could not be denied."); return; }
+  if (!response.ok) { showProjectOutcome(result.error || "Deletion request could not be denied.", true); return; }
   await loadDeletionRequests();
   renderAll();
-  alert("Project deletion request denied and removed.");
+  showProjectOutcome("Project deletion request denied and removed.");
 }
 
 function renderAll() {

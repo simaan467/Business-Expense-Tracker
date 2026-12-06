@@ -710,14 +710,14 @@ function renderDeletionRequests(currentUserName) {
 async function approvePendingInvestment(id) {
   const response = await fetch(`${API_BASE_URL}/api/pending-investments/${encodeURIComponent(id)}/approve`, { method: "POST" });
   const result = await response.json();
-  if (!response.ok) { alert(result.error || "Investment request could not be approved."); return; }
+  if (!response.ok) { showRequestSubmitted(result.error || "Investment request could not be approved.", true); return; }
   await loadInvestments();
-  alert(result.request.status === "approved" ? "Investment approved and recorded." : "Your approval was recorded.");
+  showRequestSubmitted(result.request.status === "approved" ? "Investment approved and recorded." : "Your approval was recorded.");
 }
 
 function openAddInvestmentModal(investorName) {
   const investor = investors.find(item => item.name === investorName);
-  if (!investor) { alert("Investor details could not be found."); return; }
+  if (!investor) { showRequestSubmitted("Investor details could not be found.", true); return; }
   investmentRequestInvestor = investor;
   document.getElementById("addInvestmentInvestorName").textContent = `Adding an investment for ${investor.name}`;
   document.getElementById("addInvestmentAmount").value = "";
@@ -758,22 +758,22 @@ async function submitInvestmentRequest() {
 
 async function approvePendingTransaction(id) {
   const approverName = getCurrentUserName();
-  if (!approverName) { alert("Please log in again before approving a transaction."); return; }
+  if (!approverName) { showRequestSubmitted("Please log in again before approving a transaction.", true); return; }
   const response = await fetch(`${API_BASE_URL}/api/pending-transactions/${encodeURIComponent(id)}/approve`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ approverName })
   });
   const result = await response.json();
-  if (!response.ok) { alert(result.error || "Transaction could not be approved."); return; }
+  if (!response.ok) { showRequestSubmitted(result.error || "Transaction could not be approved.", true); return; }
   showRequestSubmitted("Your approval has been submitted.");
   await Promise.all([loadPendingTransactions(), loadRemoteTransactions()]);
   refreshState(); renderAll();
-  if (result.transaction.status === "approved") alert("Approval recorded. The transaction is now in the project ledger.");
+  if (result.transaction.status === "approved") showRequestSubmitted("Approval recorded. The transaction is now in the project ledger.");
 }
 
 async function denyPendingTransaction(id) {
   const response = await fetch(`${API_BASE_URL}/api/pending-transactions/${encodeURIComponent(id)}/deny`, { method: "POST" });
   const result = await response.json();
-  if (!response.ok) { alert(result.error || "Transaction could not be denied."); return; }
+  if (!response.ok) { showRequestSubmitted(result.error || "Transaction could not be denied.", true); return; }
   await loadPendingTransactions();
   showRequestSubmitted("Transaction request denied and removed.");
 }
@@ -781,7 +781,7 @@ async function denyPendingTransaction(id) {
 async function denyPendingInvestment(id) {
   const response = await fetch(`${API_BASE_URL}/api/pending-investments/${encodeURIComponent(id)}/deny`, { method: "POST" });
   const result = await response.json();
-  if (!response.ok) { alert(result.error || "Investment request could not be denied."); return; }
+  if (!response.ok) { showRequestSubmitted(result.error || "Investment request could not be denied.", true); return; }
   await loadInvestments();
   showRequestSubmitted("Investment request denied and removed.");
 }
@@ -790,7 +790,7 @@ async function deletePendingTransaction(id) {
   if (!confirm("Delete this pending transaction request?")) return;
   const response = await fetch(`${API_BASE_URL}/api/pending-transactions/${encodeURIComponent(id)}/delete`, { method: "POST" });
   const result = await response.json();
-  if (!response.ok) { alert(result.error || "Request could not be deleted."); return; }
+  if (!response.ok) { showRequestSubmitted(result.error || "Request could not be deleted.", true); return; }
   showRequestSubmitted("Your delete request has been submitted.");
   await loadPendingTransactions();
 }
@@ -1124,12 +1124,12 @@ async function addTransaction() {
     showRequestSubmitted("Your transaction request has been sent for approval.");
     if (result.transaction.status === "approved") {
       await loadRemoteTransactions();
-      alert("Transaction saved to the ledger.");
+      showRequestSubmitted("Transaction saved to the ledger.");
     } else {
-      alert("Transaction submitted for investor approval. It will appear in the ledger after the required approvals.");
+      showRequestSubmitted("Transaction submitted for investor approval. It will appear in the ledger after the required approvals.");
     }
   } catch (error) {
-    alert(error.message);
+    showRequestSubmitted(error.message, true);
     return;
   }
   document.getElementById("transactionPaidTo").value = "";
@@ -1149,8 +1149,8 @@ async function addProjectMember() {
   const existingName = document.getElementById("projectMemberExisting").value;
   const mobileInput = document.getElementById("projectMemberMobile");
   const mobile = mobileInput.value.trim();
-  if (!existingName && !mobile) { alert("Choose an existing member or enter a registered mobile number."); return; }
-  if (existingName && mobile) { alert("Use either an existing member or a registered mobile number, not both."); return; }
+  if (!existingName && !mobile) { showRequestSubmitted("Choose an existing member or enter a registered mobile number.", true); return; }
+  if (existingName && mobile) { showRequestSubmitted("Use either an existing member or a registered mobile number, not both.", true); return; }
 
   let member;
   try {
@@ -1172,7 +1172,7 @@ async function addProjectMember() {
       throw new Error(`${member.name} is already assigned to this project.`);
     }
     await assignProjectMember(project.id, { name: member.name, mobile: member.mobile, role: member.role });
-  } catch (error) { alert(error.message); return; }
+  } catch (error) { showRequestSubmitted(error.message, true); return; }
 
   const projectIndex = projects.findIndex(item => String(item.id) === String(project.id));
 

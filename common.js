@@ -1,3 +1,5 @@
+window.alert = function () {};
+
 const STORAGE_KEYS = Object.freeze({
   investors: "investors",
   supervisors: "supervisors",
